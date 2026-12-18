@@ -636,7 +636,8 @@ def select_bio_hot(alerts, bt, n=5, now=None):
     event), or when it made a verified critical move on its own. One card per
     ticker: the material SEC card, else a news card, else the strongest card.
     """
-    bt_tickers = {t for c in (bt or {}).get("items", []) for t in (c.get("tickers") or [])}
+    bt_tickers = {t for c in (bt or {}).get("items", []) if c.get("sev", 3) >= 3
+                  for t in (c.get("tickers") or [])}
     sev_rank = {"crit": 3, "warn": 2, "info": 1}
     by_t = {}
     for a in alerts:
@@ -648,7 +649,8 @@ def select_bio_hot(alerts, bt, n=5, now=None):
         # quality-weighted signal types: SEC filings and price severity count as
         # they are; news counts only when it reports an actual event
         kinds = {("news" if _event_news(g) else g["kind"]) for g in group if
-                 g["kind"] != "news" or _event_news(g)}
+                 (g["kind"] != "news" or _event_news(g)) and
+                 (g["kind"] != "sec" or bool(_sec_items(g) & BIO_FRESH_FILING_ITEMS))}
         material_sec = any(g["kind"] == "sec" and _sec_items(g) & BIO_MATERIAL_ITEMS for g in group)
         corroboration = len(kinds) + (1 if t in bt_tickers else 0)
         if corroboration < 2:
@@ -1532,6 +1534,7 @@ BT_LOOKBACK_DAYS = 14
 BT_NEWS_QUERIES = [
     '"phase 3" (results OR data OR readout OR topline) (biotech OR pharma OR drug OR trial)',
     'FDA (approves OR approval OR rejects OR "complete response letter") (drug OR therapy OR vaccine)',
+    'FDA ("IND clearance" OR "clinical trial application" OR "approval to initiate") biotech',
     '("breakthrough therapy designation" OR "priority review" OR "fast track") (biotech OR pharma OR drug)',
     '(ESMO OR ASCO OR ASH OR AACR OR AHA) (pivotal OR "phase 3" OR "phase 2") (data OR results OR readout)',
     '"phase 2" (results OR data OR readout OR topline OR "primary endpoint") (trial OR study) (cancer OR tumor OR drug OR biotech OR pharma)',
@@ -1550,10 +1553,14 @@ def _bt_rss(url, source, n):
         if not t:
             continue
         pub_dt = scan_utils.parse_pub(item.findtext("pubDate"))
+        publisher = (item.findtext("source") or source).strip()[:100]
+        trailer = " - " + publisher
+        if publisher != source and t.endswith(trailer):
+            t = t[:-len(trailer)].rstrip()
         out.append({"title": t, "link": (item.findtext("link") or "").strip(),
                     "pub_ts": pub_dt.timestamp() if pub_dt else None,
                     "date": fmt_pub(item.findtext("pubDate") or ""),
-                    "source": source})
+                    "feed": source, "source": publisher})
         if len(out) >= n:
             break
     return out
@@ -1629,7 +1636,9 @@ def _bt_openfda_items():
                              f"?event=overview.process&ApplNo={re.sub(r'^[A-Z]+', '', an)}"),
                     "pub_ts": pub.timestamp(),
                     "date": pub.astimezone(JER).strftime("%d.%m.%Y").lstrip("0"),
-                    "source": "FDA · openFDA"})
+                    "source": "FDA · openFDA", "feed": "FDA · openFDA",
+                    "asset": brand, "sponsor": sponsor, "variant": "generic" if generic else "",
+                    "official_market_approval": True})
     out.sort(key=lambda x: -(x["pub_ts"] or 0))
     return out[:40]
 
@@ -1680,38 +1689,60 @@ def _bt_yahoo_ticker(query):
         data = http_get_json(url, timeout=10)
     except Exception:
         return None
-    qtok = set((scan_utils._bt_norm_name(query) or "").split())
+    qtok = scan_utils._bt_norm_name(query)
     for qt in data.get("quotes", []):
         if (qt.get("exchDisp") or "") not in ("NASDAQ", "NYSE", "NYSE American", "AMEX"):
             continue
         name = qt.get("shortname") or qt.get("longname") or ""
-        ntok = set((scan_utils._bt_norm_name(name) or "").split())
-        if qtok and ntok and qtok & ntok:
+        ntok = scan_utils._bt_norm_name(name)
+        if qtok and ntok and len(qtok) >= 4 and (qtok == ntok or ntok.startswith(qtok + " ")):
             return qt.get("symbol") or None
     return None
 
 
+def _bt_item(article, lexicon):
+    """Classify raw articles again on every merge, including old cache records."""
+    r=dict(article)
+    title=r.get('title','')
+    if r.get('nct'):
+        cat='phase3' if 'PHASE3' in r.get('phases',[]) else 'phase2'
+        cls={'cat':cat,'sev':2 if cat=='phase3' else 1,'dir':0}
+    elif r.get('official_market_approval'):
+        cls={'cat':'fda','sev':2 if r.get('variant')=='generic' else 4,'dir':1}
+    else:
+        cls=scan_utils.classify_breakthrough(title)
+    if not cls:
+        return None
+    r.update(cls)
+    owner,assets,bridge=scan_utils.breakthrough_identity(r,lexicon)
+    try:
+        link=urllib.parse.urlparse(r.get('link') or '')
+        host=(link.hostname or '').lower()
+        if link.scheme not in {'http','https'} or not host:
+            return None
+    except ValueError:
+        return None
+    official_fda=r.get('feed','').startswith('FDA') and (host=='fda.gov' or host.endswith('.fda.gov'))
+    official_trial=bool(r.get('nct') and host=='clinicaltrials.gov')
+    return {**r,'owner':owner,'assets':assets,'bridge':bridge,'official':official_fda or official_trial,
+            'variant':'generic' if re.search(r'\bgeneric\b',title,re.I) else r.get('variant','')}
+
+
 def _bt_cache_items_for_merge(cached_items, cutoff):
-    """Still-in-window cached clusters -> item dicts, so the normal clustering
-    pass dedups them against fresh items with the same tested semantics. Without
-    this merge a story that falls out of one run's Google News results vanishes
-    within the hour although the section promises a BT_LOOKBACK_DAYS window.
-    Undated or out-of-window cache entries are dropped."""
-    out = []
     for c in cached_items or []:
-        pts = c.get("pub_ts")
-        if not pts or pts < cutoff or not c.get("title") or not c.get("cat"):
-            continue
-        srcs = c.get("sources") or [{"source": "", "link": c.get("link", "")}]
-        for s in srcs[:3]:
-            out.append({"title": c["title"], "link": s.get("link") or c.get("link", ""),
-                        "pub_ts": pts, "date": c.get("date", ""),
-                        "cat": c["cat"], "sev": c.get("sev", 1), "dir": c.get("dir", 0),
-                        "tickers": list(c.get("tickers") or []),
-                        "companies": list(c.get("companies") or []),
-                        "source": s.get("source", ""),
-                        "nct": (c.get("ncts") or [None])[0]})
-    return out
+        articles=c.get('articles')
+        if not articles:
+            # Legacy clusters did not preserve each source headline; keep the
+            # representative only rather than reassign unrelated links/tickers.
+            src=next((s for s in c.get('sources',[]) if s.get('link')==c.get('link')), {})
+            old={k:c.get(k) for k in ('title','link','pub_ts','date')}
+            old['source']=src.get('source','')
+            if old['source'].startswith('FDA'):
+                old['feed']=old['source']
+            articles=[old]
+        for article in articles:
+            if (article.get('pub_ts') or 0)>=cutoff and article.get('title'):
+                yield article
 
 
 def breakthrough_section():
@@ -1744,47 +1775,27 @@ def breakthrough_section():
             pass
 
     errors = []
-    raw = _bt_news_items(errors) + _bt_fda_items(errors)
+    raw = _bt_news_items(errors) + _bt_fda_items(errors) + _bt_ctgov_items(errors)
     cutoff = time.time() - BT_LOOKBACK_DAYS * 86400
-    items = []
-    for r in raw:
-        cls = scan_utils.classify_breakthrough(r["title"])
-        if not cls:
-            continue
-        if r["pub_ts"] and r["pub_ts"] < cutoff:
-            continue
-        items.append({**r, "cat": cls["cat"], "sev": cls["sev"], "dir": cls["dir"],
-                      "tickers": scan_utils.extract_tickers(r["title"]),
-                      "companies": scan_utils.companies_in_text(r["title"], lexicon)})
-    for r in _bt_ctgov_items(errors):
-        cat = "phase3" if "PHASE3" in r["phases"] else "phase2"
-        comps = []
-        for sp in r["sponsors"]:
-            for t in scan_utils.companies_in_text(sp, lexicon):
-                if t not in comps:
-                    comps.append(t)
-        items.append({**r, "cat": cat, "sev": 2 if cat == "phase3" else 1,
-                      "dir": 0, "tickers": [], "companies": comps})
-
-    # best-effort ticker resolution for unmatched CT sponsors (bounded requests)
-    resolved = 0
+    items = [it for r in raw if r.get('pub_ts') and r['pub_ts'] >= cutoff
+             if (it := _bt_item(r, lexicon))]
+    previous = [it for r in _bt_cache_items_for_merge(cache.get('items'), cutoff)
+                if (it := _bt_item(r, lexicon))]
+    stale = not items and bool(previous)
+    # Bound one best-effort lookup per distinct unresolved *lead* sponsor.
+    resolved = {}
     for it in items:
-        if resolved >= BT_YAHOO_RESOLVE_MAX:
-            break
-        if it.get("nct") and not it["companies"] and it["sev"] >= 2 and it.get("sponsors"):
-            tk = _bt_yahoo_ticker(it["sponsors"][0])
-            resolved += 1
-            if tk:
-                it["companies"] = [tk]
-            time.sleep(0.7)
-
-    fresh = scan_utils.cluster_breakthroughs(items)
-    stale = False
-    if fresh:
-        clusters = scan_utils.cluster_breakthroughs(
-            items + _bt_cache_items_for_merge(cache.get("items"), cutoff))
+        sp = (it.get('sponsors') or [''])[0]
+        if it.get('nct') and not it['owner'] and it['sev'] >= 2 and sp:
+            if sp not in resolved and len(resolved) < BT_YAHOO_RESOLVE_MAX:
+                resolved[sp] = _bt_yahoo_ticker(sp)
+                time.sleep(0.7)
+            if resolved.get(sp):
+                it['owner'] = resolved[sp]
+    clusters=scan_utils.cluster_breakthroughs(items + previous)
+    if items:
         cache = {"fetched_at": datetime.now(JER).strftime("%-d.%-m.%Y, %-H:%M"),
-                 "items": clusters}
+                 "items": clusters[:BT_MAIN_MAX + BT_MORE_MAX]}
         try:
             tmp_path = BT_CACHE + ".tmp"
             with open(tmp_path, "w", encoding="utf-8") as fh:
@@ -1792,9 +1803,6 @@ def breakthrough_section():
             os.replace(tmp_path, BT_CACHE)
         except Exception as e:
             fail("breakthroughs", f"cache save: {e}")
-    elif cache.get("items"):
-        clusters = cache["items"]
-        stale = True
     srcs = sorted({s["source"] for c in clusters for s in c.get("sources", [])})
     return {"items": clusters[:BT_MAIN_MAX], "more": clusters[BT_MAIN_MAX:BT_MAIN_MAX + BT_MORE_MAX],
             "stale": stale, "failed": not clusters, "errors": sorted(set(errors)),
@@ -1809,6 +1817,12 @@ def _bt_card(c, fresh_badge, ltr):
     cat_he = scan_utils.BT_CATEGORY_HE.get(c.get("cat", ""), c.get("cat", ""))
     disp = list(dict.fromkeys(list(c.get("tickers") or []) + list(c.get("companies") or [])))[:4]
     tick_line = " ".join(f'<span class="tick">{esc(t)}</span>' for t in disp)
+    if c.get('official'):
+        verify_note = 'מקור רשמי' if not c.get('ncts') else 'מרשם ניסויים רשמי'
+    elif c.get('cat') in {'fda','crl','device','trial_auth','reg_report'}:
+        verify_note = 'דיווח · לא אומת מול FDA'
+    else:
+        verify_note = 'דיווח'
     fresh = fresh_badge({"ts": c.get("pub_ts")})
     srcs = c.get("sources") or [{"source": "", "link": c.get("link", "")}]
     links = " · ".join(
@@ -1817,12 +1831,15 @@ def _bt_card(c, fresh_badge, ltr):
     ncts = " ".join(
         f'<a class="src-link" href="https://clinicaltrials.gov/study/{esc(n)}" target="_blank" rel="noopener">{ltr(n)} ↗</a>'
         for n in c.get("ncts", [])[:3])
+    if not c.get("official") and c.get("cat") in {"fda", "crl", "device", "trial_auth"}:
+        cat_he = "דווח: " + cat_he
     return (f'<div class="alert {dir_cls}" data-kind="bt">'
             f'<div class="a-top">{fresh}<span class="sp"></span>'
             f'<span class="kbadge">{esc(cat_he)}</span>{dir_badge}{tick_line}</div>'
+            f'<div class="a-comp">{esc(verify_note)}</div>'
             f'<div class="a-head">{esc(c.get("title", ""))}</div>'
             + (f'<div class="a-comp">{ncts}</div>' if ncts else "")
-            + f'<div class="a-bot">{links}'
+            + f'<div class="a-bot"><span>מקורות: {links}</span>'
               f'<span class="a-src">{esc(c.get("date", ""))}</span></div></div>')
 
 

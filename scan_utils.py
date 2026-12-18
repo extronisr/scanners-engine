@@ -231,7 +231,7 @@ BT_COMPANY_ALIASES = {
     "biogen": "BIIB", "biomarin": "BMRN", "novartis": "NVS", "roche": "RHHBY",
     "hoffmann-la roche": "RHHBY", "genentech": "RHHBY", "astrazeneca": "AZN",
     "gsk": "GSK", "glaxosmithkline": "GSK", "sanofi": "SNY",
-    "johnson & johnson": "JNJ", "j&j": "JNJ", "novo nordisk": "NVO",
+    "johnson & johnson": "JNJ", "j&j": "JNJ", "novo nordisk": "NVO", "novo": "NVO", "novo nodrisk": "NVO",
     "biontech": "BNTX", "crispr therapeutics": "CRSP", "intellia": "NTLA",
     "editas": "EDIT", "sarepta": "SRPT", "alnylam": "ALNY", "ionis": "IONS",
     "ultragenyx": "RARE", "argenx": "ARGX", "takeda": "TAK", "bayer": "BAYRY",
@@ -242,7 +242,11 @@ BT_COMPANY_ALIASES = {
 }
 
 BT_CATEGORY_HE = {
-    "fda": "אישור FDA",
+    "fda": "אישור FDA לשיווק",
+    "device": "החלטת FDA על בדיקה או מכשיר",
+    "trial_auth": "אישור להתחלת ניסוי",
+    "trial_filing": "הוגשה בקשה לניסוי",
+    "reg_report": "דיווח רגולטורי לא מסווג",
     "spec": "ציפייה לאישור FDA",
     "crl": "דחיית FDA",
     "phase3": "תוצאות שלב 3",
@@ -270,7 +274,7 @@ _BT_OPS = re.compile(
 
 _BT_READOUT = re.compile(
     r"results?|data|readout|top[\s-]?line|meets?|\bmet\b|fails?|misses?|wins?\b|"
-    r"endpoint|announces?|posts?\b|reports?|cuts?|reduces?|reduction|"
+    r"endpoint|reduces?|reduced|reduction|"
     r"overall survival|progression-free|recurrence-free|\bpfs\b|\borr\b|\bos\b|"
     r"response rate|efficacy",
     re.I)
@@ -387,6 +391,24 @@ def breakthrough_direction(title):
     return 0
 
 
+_BT_TRIAL_REG = re.compile(
+    r"\bIND\b|investigational new drug|(?:clinical trial|phase\s*[1-3iv]+)\s+application|"
+    r"(?:to|for)\s+(?:initiat(?:e|ion)|begin|start|conduct|commence).{0,65}(?:trial|study|phase)|"
+    r"(?:clears?|clearance|authoriz\w*|approval)\s+(?:of|for)\s+(?:its\s+|the\s+|a\s+)?(?:first\s+|new\s+)?(?:clinical\s+)?(?:trial|study)\b", re.I)
+_BT_FILING = re.compile(r"\b(?:files?|filed|filing|submits?|submitted|submission|applies|application accepted)\b", re.I)
+_BT_DEVICE = re.compile(r"\b(?:blood test|diagnostic(?: test)?|medical device|multi.cancer (?:detection|blood)|in vitro diagnostic)\b", re.I)
+_BT_MARKET_CONTEXT = re.compile(r"\b(?:indication|prescri\w+|sNDA|NDA|BLA|treat\w*|drug|therapy|vaccine|"
+                                r"tablet|injection|label expansion|marketing|brand|obesity)\b", re.I)
+_BT_ADMIN = re.compile(r"\b(?:layoffs?|staff cuts?|cuts? .{0,20}staff|reduces? .{0,24}(?:headcount|workforce)|"
+                       r"ahead of|gears up for|plans? to (?:start|launch))\b", re.I)
+
+
+def _bt_title_only(title):
+    # The RSS source element is removed by the feed parser when possible.
+    # This fallback handles older cached headlines and comparison fixtures.
+    return re.sub(r"\s+[-–—|]\s+[^-–—|]{1,55}$", "", title or "").strip()
+
+
 def classify_breakthrough(title):
     """Classify one headline as a biotech breakthrough event.
     Returns {"cat", "sev", "dir"} or None when the headline is not a serious
@@ -396,15 +418,24 @@ def classify_breakthrough(title):
               3 = major (phase 3 readout of any direction, CRL),
               2 = notable (positive phase 2, regulatory designations),
               1 = minor (phase 2 readout without a clear positive result)."""
-    t = (title or "").strip()
-    if not t or is_evergreen(t) or _BT_SKIP.search(t):
+    t = _bt_title_only(title)
+    if not t or is_evergreen(t) or _BT_SKIP.search(t) or _BT_ADMIN.search(t):
         return None
     if _BT_HOLD.search(t):
         return {"cat": "hold", "sev": 3, "dir": -1}
+    if _BT_TRIAL_REG.search(t):
+        if _BT_SPECULATIVE.search(t) or _BT_FILING.search(t) and not _BT_APPROVAL.search(t):
+            return {"cat": "trial_filing", "sev": 1, "dir": 0}
+        if _BT_APPROVAL.search(t) or re.search(r"\b(?:IND|CTA)\s+(?:clearance|authorization|approval)\b", t, re.I):
+            return {"cat": "trial_auth", "sev": 2, "dir": 0}
     if _BT_APPROVAL.search(t):
         if _BT_SPECULATIVE.search(t):
             # expecting a future approval is not an approval event
             return {"cat": "spec", "sev": 2, "dir": 0}
+        if _BT_DEVICE.search(t):
+            return {"cat": "device", "sev": 3, "dir": 0}
+        if not _BT_MARKET_CONTEXT.search(t):
+            return {"cat": "reg_report", "sev": 2, "dir": 0}
         if re.search(r"\bgeneric\b", t, re.I):
             # a generic approval is a real approval, just lower-impact
             return {"cat": "fda", "sev": 2, "dir": 1}
@@ -600,110 +631,126 @@ def _bt_norm_title(t):
     return re.sub(r"\W+", " ", (t or "").lower()).strip()
 
 
-def cluster_breakthroughs(items):
-    """Merge items about the same event. Two items merge when they share the
-    category AND (a ticker, a company ticker, or >=60% token overlap of the
-    smaller title). The cluster keeps the highest-severity title (ties: newest),
-    unions tickers/companies, and collects up to 3 distinct sources.
+# A small list of observed names, not a classifier or a source of FDA claims.
+# A named asset still cannot override a conflicting explicit sponsor.
+_BT_ASSET_ALIASES = {
+    'glemway': 'glemway', 'azetukalner': 'azetukalner', 'x-nova2': 'x-nova2',
+    'galleri': 'galleri', 'khondaya': 'ianalumab', 'ianalumab': 'ianalumab',
+    'tulisokibart': 'tulisokibart',
+}
+_BT_COMPETITOR = re.compile(r"\b(?:in (?:the |a )?race with|competes? with|against rival|unlike|compared (?:with|to)|amid competition (?:from|with)|rivalry with)\b", re.I)
+_BT_ACTION = re.compile(r"\b(?:wins?|gets?|receives?|secures?|announces?|reports?|obtains?|shows?|posts?|meets?|misses?|gets?|approves?|approved|clears?|authorizes?|rejects?)\b", re.I)
+_BT_REG_LEAD = re.compile(r"^(?:(?:U\.?S\.?|the)\s+)?FDA\s+(?:approves?|clears?|authorizes?|rejects?|oks?|o\.k\.s)\b", re.I)
+_BT_PRODUCT_AFTER = re.compile(r"\b(?i:approves?|clears?|authorizes?|rejects?|oks?)\s+(?i:the\s+)?(?!(?i:first|new|expanded|generic|of)\b)([A-Z][a-z][A-Za-z0-9-]{3,})(?=\s+(?:for|as)\b)")
+_BT_DRUG_CODE = re.compile(r"\b(?:[A-Z]{2,7}-?\d{2,5}[A-Z]?|[A-Z]{2,10}[-‑]\d{1,5})\b")
+_BT_BIO_OBESITY = re.compile(r"obesity|weight[ -]loss", re.I)
+_BT_BIO_COMBO = re.compile(r"combination.{0,22}glp[ -]?1|next[ -]gen(?:eration)?", re.I)
+_BT_ID_NOISE = re.compile(r"^(?:GLP|F[AD]A|CDKL|HER|SARS|COVID|AT|PD|TYPE|ASCO|ESMO)\d*$", re.I)
 
-    items: [{title, link, pub_ts, source, cat, sev, dir, tickers, companies, nct?}]
-    Returns clusters sorted by severity then recency."""
-    items = sorted(items, key=lambda x: -(x.get("pub_ts") or 0))
-    # company-name words are identity, not event evidence: never let the
-    # shared company name itself justify a merge
-    co_words = set()
-    for _a in BT_COMPANY_ALIASES:
-        co_words.update(_a.split())
-    # distinctive tokens: uncommon across this batch (drug names like 'hibsago')
-    # merge same-category items even when outlet wording differs.
-    df = {}
-    toks_per = []
-    for it in items:
-        tk = _bt_title_tokens(it.get("title", ""))
-        toks_per.append(tk)
-        for t in tk:
-            df[t] = df.get(t, 0) + 1
-    n = max(1, len(items))
-    distinctive = {t for t, c in df.items()
-                   if len(t) >= 6 and c <= 2 and t not in _BT_COMMON_NEWS}
-    clusters = []
-    for it in items:
-        if not it.get("title") or not it.get("cat"):
-            continue
-        toks = _bt_title_tokens(it["title"])
-        placed = None
-        for c in clusters:
-            if c["cat"] != it["cat"]:
-                continue
-            # A conflicting trial id blocks the merge: same company + same
-            # category is not proof of the same event.
-            if c["ncts"] and it.get("nct") and it["nct"] not in c["ncts"]:
-                continue
-            # opposite directions (approval vs rejection) are different events:
-            # a failure must never disappear into a success cluster
-            if c["dir"] and it.get("dir") and c["dir"] != it["dir"]:
-                continue
-            # the same article title is the same event regardless of how often
-            # it appears in this batch (distinctive-token stats are
-            # batch-frequency-sensitive and fail on accumulated caches)
-            if _bt_norm_title(it["title"]) == c["_norm"]:
-                placed = c
-                break
-            ct = c["_toks"]
-            co_here = {t.lower() for t in c["tickers"] + (it.get("tickers") or [])}
-            ft = toks - _BT_COMMON_NEWS - co_words - co_here
-            fct = ct - _BT_COMMON_NEWS - co_words - co_here
-            inter = (ft & fct) if (ft and fct) else set()
-            shared_co = bool(set(c["tickers"]) & set(it.get("tickers") or [])) \
-                     or bool(set(c["companies"]) & set(it.get("companies") or []))
-            if shared_co:
-                # same company + same category still needs token evidence of
-                # the same drug/event; the company name alone is not enough
-                if inter:
-                    placed = c
-                    break
-            elif (inter and (inter & distinctive)
-                    and len(inter) / min(len(ft), len(fct)) >= 0.5):
-                # cross-company merge needs BOTH a batch-distinctive shared
-                # token AND high overlap - a lone medical term is not an event
-                placed = c
-                break
-        if placed is None:
-            placed = {"title": it["title"], "link": it.get("link", ""),
-                      "pub_ts": it.get("pub_ts"), "date": it.get("date", ""),
-                      "cat": it["cat"], "sev": it["sev"], "dir": it["dir"],
-                      "tickers": list(it.get("tickers") or []),
-                      "companies": list(it.get("companies") or []),
-                      "sources": [], "ncts": [], "_toks": set(toks),
-                      "_norm": _bt_norm_title(it["title"])}
-            clusters.append(placed)
-        else:
-            placed["_toks"] |= toks
-            if it["sev"] > placed["sev"]:
-                placed.update({"title": it["title"], "link": it.get("link", ""),
-                               "pub_ts": it.get("pub_ts"), "date": it.get("date", ""),
-                               "sev": it["sev"], "dir": it["dir"]})
-            if placed["dir"] == 0 and it["dir"]:
-                placed["dir"] = it["dir"]
-        for t in (it.get("tickers") or []):
-            if t not in placed["tickers"]:
-                placed["tickers"].append(t)
-        for t in (it.get("companies") or []):
-            if t not in placed["companies"]:
-                placed["companies"].append(t)
-        src = {"source": it.get("source", ""), "link": it.get("link", "")}
-        if src["source"] and all(s["link"] != src["link"] for s in placed["sources"]):
-            if len(placed["sources"]) < 3:
-                placed["sources"].append(src)
-        if it.get("nct") and it["nct"] not in placed["ncts"]:
-            placed["ncts"].append(it["nct"])
+
+def breakthrough_identity(item, lexicon):
+    """Return conservative sponsor and event aliases; the rest are mentions, not owners."""
+    title = _bt_title_only(item.get('title'))
+    core = _BT_COMPETITOR.split(title, maxsplit=1)[0]
+    # FDA-leading headlines name a recipient or the asset's possessive sponsor.
+    # Actor-leading headlines name the actor before the event verb. A generic
+    # post-verb company mention cannot take over the ticker.
+    action = _BT_ACTION.search(core)
+    if item.get('sponsors'):
+        subject = item['sponsors'][0]
+    elif item.get('sponsor'):
+        subject = item['sponsor']
+    elif _BT_REG_LEAD.match(core):
+        obj = _BT_REG_LEAD.sub('', core).strip()
+        possessive = re.match(r"([A-Za-z0-9 .&+-]{2,65})['’]s\b", obj, re.I)
+        subject = possessive[1] if possessive else re.split(r"\s+(?:for|as|to treat|in|after)\s+", obj, maxsplit=1, flags=re.I)[0]
+        if not possessive and len(subject.split()) > 3:
+            subject = ''
+    else:
+        subject = core[:action.start()] if action else core
+        subject = re.split(r"\s+(?:stock|shares|after|following|amid)\b", subject, maxsplit=1, flags=re.I)[0]
+    names = companies_in_text(subject, lexicon)
+    explicit = extract_tickers(subject)
+    actors = sorted(set(names + explicit))
+    owner = actors[0] if len(actors) == 1 else ''
+    low = core.lower().replace('‑','-')
+    assets = {norm for alias,norm in _BT_ASSET_ALIASES.items()
+              if re.search(r'(?<![\w-])'+re.escape(alias)+r'(?![\w-])', low)}
+    if item.get('asset'):
+        assets.add(item['asset'].lower().strip())
+    assets.update(m[0].lower().replace('‑','-') for m in _BT_DRUG_CODE.finditer(core)
+                  if not m[0].startswith('NCT') and not _BT_ID_NOISE.match(m[0].replace("-", "")))
+    m=_BT_PRODUCT_AFTER.search(core)
+    if m:
+        word=m[1].lower()
+        if word not in lexicon and word not in {'fda','treatment','primary','combination','clinical','late-onset','marketing','expanded'}:
+            assets.add(_BT_ASSET_ALIASES.get(word,word))
+    if item.get('nct'):
+        assets.add(item['nct'].lower())
+    # Narrow description bridge when the named Novo event lacks its brand in a
+    # second headline. Never infer a company from an anonymous obesity headline.
+    bridge = bool(item.get('cat') == 'fda' and _BT_BIO_OBESITY.search(core)
+                  and ((owner == 'NVO' and _BT_BIO_COMBO.search(core)) or 'glemway' in assets or (owner == 'NVO' and bool(re.search(r'brand new weight loss drug', core, re.I)))
+                       or (not owner and re.search(r"combination.{0,22}glp[ -]?1", core, re.I))))
+    return owner, sorted(assets), 'combination-glp1-obesity' if bridge else ''
+
+
+def cluster_breakthroughs(items):
+    """Group by milestone and sponsor/asset evidence. Never union unrelated tickers.
+
+    Exact syndicated headlines, matching product/trial IDs and a narrow
+    descriptive bridge can corroborate an event. Shared sponsor words, general
+    terms and neighboring tickers are not proof that two milestones are one.
+    """
+    def ts(it): return it.get('pub_ts') or 0
+    def weight(it): return (bool(it.get('official')), bool(it.get('owner')), bool(it.get('assets')), it['sev'], ts(it))
+    def category(it): return it.get('cat') == 'fda' and it.get('variant') or ''
+    def matches(c,it):
+        a=c['articles'][0]
+        if c['cat'] != it['cat'] or (c['dir'] and it['dir'] and c['dir'] != it['dir']): return False
+        if c['owner'] and it.get('owner') and c['owner'] != it['owner']: return False
+        if category(a) != category(it):return False
+        nct=it.get('nct'); ncts=c['ncts']
+        if nct and ncts and nct not in ncts:return False
+        if _bt_norm_title(_bt_title_only(it['title'])) in c['_titles']:return True
+        if not ts(it) or not ts(a) or abs(ts(a)-ts(it)) > 5*86400:return False
+        if set(it.get('assets') or []) & c['_assets']:return True
+        return bool(it.get('bridge') and it['bridge']==c['_bridge'] and (it.get('owner') or c['owner'])
+                    and abs(ts(a)-ts(it)) <= 2*86400
+                    and (not it.get('assets') or not c['_assets'] or 'glemway' in c['_assets'] and 'glemway' in it['assets']))
+    valid=[it for it in items if it.get('title') and it.get('cat')]
+    clusters=[]
+    for it in sorted(valid,key=weight,reverse=True):
+        possible=[c for c in clusters if matches(c,it)]
+        c=possible[0] if len(possible)==1 else None
+        if c is None:
+            c={'cat':it['cat'],'dir':it['dir'],'owner':it.get('owner',''),'articles':[],
+               '_titles':set(),'_assets':set(),'_bridge':'','ncts':[]}
+            clusters.append(c)
+        c['_titles'].add(_bt_norm_title(_bt_title_only(it['title'])))
+        c['_assets'].update(it.get('assets') or [])
+        c['_bridge']=c['_bridge'] or it.get('bridge','')
+        c['owner']=c['owner'] or it.get('owner','')
+        c['dir']=c['dir'] or it['dir']
+        if it.get('nct') and it['nct'] not in c['ncts']:c['ncts'].append(it['nct'])
+        if it.get('link') not in {a.get('link') for a in c['articles']} and len(c['articles'])<10:
+            c['articles'].append(it)
+    out=[]
     for c in clusters:
-        if not c["date"] and c.get("pub_ts"):
-            c["date"] = dt.datetime.fromtimestamp(c["pub_ts"], dt.timezone.utc).date().isoformat()
-        c.pop("_toks", None)
-        c.pop("_norm", None)
-    clusters.sort(key=lambda c: (-c["sev"], -(c["pub_ts"] or 0)))
-    return clusters
+        a=max(c['articles'],key=weight)
+        sources=[]; seen=set()
+        for it in sorted(c['articles'],key=weight,reverse=True):
+            href=it.get('link'); source=it.get('source') or 'מקור הדיווח'
+            stamp=source.casefold()
+            if href and stamp not in seen:
+                seen.add(stamp);sources.append({'source':source,'link':href})
+        label={k:a.get(k) for k in ('title','link','date','pub_ts')}
+        out.append({**label,'cat':c['cat'],'dir':c['dir'],'sev':max(x['sev'] for x in c['articles']),
+                    'tickers':[c['owner']] if c['owner'] else [],'companies':[],
+                    'sources':sources[:6],'ncts':c['ncts'],'official':any(x.get('official') for x in c['articles']),
+                    'articles':c['articles']})
+    out.sort(key=lambda c:(c['sev']>=3 and c['official'],c['sev'],c['official'],c['pub_ts'] or 0),reverse=True)
+    return out
 
 
 def three_day_marker(closes, window=15, crash_thresh=-4.0, exclude_last=False):
