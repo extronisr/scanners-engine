@@ -13,7 +13,7 @@ def test_breakout_chart_uses_scanner_close_and_threshold():
 
 def test_dip_chart_shows_actual_reference_band_and_missing_values_do_not_invent_plot():
     out=g.threshold_chart([43.81,40.58,40.09,40.48,40.625],40.43,status='DIP',top=40.43*1.03)
-    assert '$40.43–$41.64' in out and '$40.62' in out
+    assert '$40.43–$41.64' in out and '$40.625' in out
     assert '10%–30%' in out and 'RSI מתחת' in out
     assert '<rect' in out and out.count('stroke-dasharray')==2
     assert not g.threshold_chart([1.0,float('nan')],1.2,status='DIP',top=1.3)

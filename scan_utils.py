@@ -634,7 +634,7 @@ def _bt_norm_title(t):
 # A small list of observed names, not a classifier or a source of FDA claims.
 # A named asset still cannot override a conflicting explicit sponsor.
 _BT_ASSET_ALIASES = {
-    'glemway': 'glemway', 'azetukalner': 'azetukalner', 'x-nova2': 'x-nova2',
+    'glemway': 'glemway', 'cagrisema': 'glemway', 'azetukalner': 'azetukalner', 'x-nova2': 'x-nova2',
     'galleri': 'galleri', 'khondaya': 'ianalumab', 'ianalumab': 'ianalumab',
     'tulisokibart': 'tulisokibart',
 }
@@ -739,7 +739,7 @@ def cluster_breakthroughs(items):
     for c in clusters:
         a=max(c['articles'],key=weight)
         sources=[]; seen=set()
-        for it in sorted(c['articles'],key=weight,reverse=True):
+        for it in sorted(c['articles'],key=lambda x:(bool(x.get('official')), bool(x.get('issuer')), x.get('source') == 'Reuters', weight(x)),reverse=True):
             href=it.get('link'); source=it.get('source') or 'מקור הדיווח'
             stamp=source.casefold()
             if href and stamp not in seen:

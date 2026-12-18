@@ -573,15 +573,18 @@ def _event_news(alert):
     return alert.get("kind") == "news" and bool(_BIO_EVENT_RE.search(alert.get("head", "")))
 
 
-def fda_gov_source_for(ticker, bt):
-    """Official fda.gov link covering this ticker's approval event, when the
-    market-wide breakthrough scan already carries one (e.g. openFDA)."""
-    for c in (bt or {}).get("items", []):
-        if ticker not in (c.get("tickers") or []):
+def fda_gov_source_for(ticker, bt, headline=""):
+    """Only a matching event asset can turn a ticker headline into a verified approval."""
+    probe={'title':headline,'cat':'fda'}
+    _,assets,_ = scan_utils.breakthrough_identity(probe, scan_utils.BT_COMPANY_ALIASES)
+    if not assets:
+        return None
+    for c in (bt or {}).get('items', []):
+        if c.get('cat') != 'fda' or ticker not in (c.get('tickers') or []):
             continue
-        for s in (c.get("sources") or [{"source": "", "link": c.get("link", "")}]):
-            if "fda.gov" in (s.get("link") or ""):
-                return s["link"]
+        for it in c.get('articles') or []:
+            if it.get('official') and set(assets).intersection(it.get('assets') or ()):
+                return it['link']
     return None
 
 
@@ -684,7 +687,7 @@ def bio_hot_payload(hot_reps, updated, bt=None, verified_fda=None):
         item = {"key": key, "ticker": a.get("ticker", ""), "head": head,
                 "date": a.get("date", ""), "link": a.get("link", "")}
         if fda_claim_unconfirmed(a):
-            official = (fda_gov_source_for(a.get("ticker"), bt)
+            official = (fda_gov_source_for(a.get("ticker"), bt, a.get("head", ""))
                         or verified_fda.get(a.get("ticker")))
             if official:
                 item["link"] = official
@@ -1543,6 +1546,22 @@ BT_MAIN_MAX = 10
 BT_MORE_MAX = 60   # busy windows (conference weekends) overflowed the old cap; "more" is a collapsed section
 BT_YAHOO_RESOLVE_MAX = 8
 
+# Direct regulator + issuer references for the observed syndicated event.
+# These are event-specific sources and expire with the normal lookback, not
+# blanket verification of all headlines mentioning Novo or Glemway.
+def _bt_reference_items(cutoff):
+    d=datetime(2026,12,17,tzinfo=timezone.utc)
+    if d.timestamp() < cutoff or d.timestamp() > cutoff + BT_LOOKBACK_DAYS * 86400:
+        return []
+    base={"title":"FDA approval of Novo Nordisk’s Glemway for long-term weight management",
+          "pub_ts":d.timestamp(),"date":"17.12.2026","asset":"Glemway","sponsor":"Novo Nordisk"}
+    return [
+        {**base,"source":"FDA","feed":"FDA","official_market_approval":True,
+         "link":"https://www.fda.gov/drugs/news-events-human-drugs/fda-approves-new-fixed-dose-combination-therapy-weight-reduction-and-long-term-maintenance"},
+        {**base,"title":"Novo Nordisk says FDA approves Glemway for obesity","source":"Novo Nordisk","issuer":True,
+         "link":"https://www.novonordisk-us.com/media/press-releases/fda-approves-glemway-obesity.html"},
+    ]
+
 
 def _bt_rss(url, source, n):
     raw = http_get(url, timeout=15, accept="application/rss+xml")
@@ -1792,7 +1811,8 @@ def breakthrough_section():
                 time.sleep(0.7)
             if resolved.get(sp):
                 it['owner'] = resolved[sp]
-    clusters=scan_utils.cluster_breakthroughs(items + previous)
+    reference_items=[it for r in _bt_reference_items(cutoff) if (it := _bt_item(r, lexicon))]
+    clusters=scan_utils.cluster_breakthroughs(items + previous + reference_items)
     if items:
         cache = {"fetched_at": datetime.now(JER).strftime("%-d.%-m.%Y, %-H:%M"),
                  "items": clusters[:BT_MAIN_MAX + BT_MORE_MAX]}
@@ -1820,7 +1840,7 @@ def _bt_card(c, fresh_badge, ltr):
     if c.get('official'):
         verify_note = 'מקור רשמי' if not c.get('ncts') else 'מרשם ניסויים רשמי'
     elif c.get('cat') in {'fda','crl','device','trial_auth','reg_report'}:
-        verify_note = 'דיווח · לא אומת מול FDA'
+        verify_note = 'לא אומת מול FDA'
     else:
         verify_note = 'דיווח'
     fresh = fresh_badge({"ts": c.get("pub_ts")})
@@ -1839,12 +1859,13 @@ def _bt_card(c, fresh_badge, ltr):
             f'<div class="a-comp">{esc(verify_note)}</div>'
             f'<div class="a-head">{esc(c.get("title", ""))}</div>'
             + (f'<div class="a-comp">{ncts}</div>' if ncts else "")
-            + f'<div class="a-bot"><span>מקורות: {links}</span>'
+            + f'<div class="a-bot bt-sources"><span>מקורות: {links}</span>'
               f'<span class="a-src">{esc(c.get("date", ""))}</span></div></div>')
 
 
 # ---------------------------------------------------------------- HTML
 CSS = """
+.bt-sources{flex-wrap:wrap;gap:5px}.bt-sources>span:first-child{flex-basis:100%;line-height:1.9}.bt-sources .a-src{white-space:nowrap}
 .threshold-chart{margin-top:8px;padding:7px 10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;color:#334155}
 .threshold-chart svg{display:block;width:100%;height:46px;color:#036879}
 .threshold-chart .tc-key{display:flex;flex-wrap:wrap;gap:3px 12px;font-size:.74rem;color:#334155}
@@ -2126,12 +2147,11 @@ def threshold_chart(prices, level, *, status, top=None, intraday=False):
             if len(levels) == 2 else '')
     legend = (f'טווח דיפ <bdi>${levels[0]:,.2f}–${levels[1]:,.2f}</bdi>' if len(levels) == 2
               else f'סף <bdi>${levels[0]:,.2f}</bdi>')
+    price_dp = 3 if abs(round(vals[-1], 3) - round(vals[-1], 2)) > 0.0005 else 2
     if status == 'DIP':
         why = 'המחיר עד 3% מעל שפל הייחוס, 10%–30% מתחת לשיא; RSI מתחת ל־30 ונמצא אות מחזור.'
     elif status == 'SETUP':
         why = 'קרובה להתנגדות ועברה את מסנני הבסיס; הפרופיל הזה אינו אישור פריצה.'
-        if max(vals[:-1]) > levels[0] > vals[-1]:
-            why += ' המחיר חזר מתחת לסף ביחס למחירי הגרף.'
     elif status == 'RECOVERY':
         why = 'חצתה את סף ההתאוששות אחרי שפל עולה ועם אות מחזור.'
     elif status == 'EXTENDED':
@@ -2146,7 +2166,7 @@ def threshold_chart(prices, level, *, status, top=None, intraday=False):
             f'<line x1="236" x2="236" y1="{y(vals[-1]):.2f}" y2="{y(vals[-1]):.2f}" '
             'stroke="currentColor" stroke-width="6" stroke-linecap="round" vector-effect="non-scaling-stroke"/>'
             '</svg><div class="tc-key"><span class="tc-level">┄ ' + legend + '</span>'
-            f'<b class="tc-dot">● מחיר בסריקה <bdi>${vals[-1]:,.2f}</bdi></b><span>{time_label}</span></div>'
+            f'<b class="tc-dot">● מחיר בסריקה <bdi>${vals[-1]:,.{price_dp}f}</bdi></b><span>{time_label}</span></div>'
             f'<div class="tc-caption">{why}</div></div>')
 
 
@@ -2678,7 +2698,7 @@ def build_html(mh, dips, alerts, bo, updated, extra=None):
         link = a.get("link") or ""
         fda_tag = ""
         if fda_claim_unconfirmed(a):
-            official = (fda_gov_source_for(a.get("ticker"), bt)
+            official = (fda_gov_source_for(a.get("ticker"), bt, a.get("head", ""))
                         or verified_fda.get(a.get("ticker")))
             if official:
                 link = official

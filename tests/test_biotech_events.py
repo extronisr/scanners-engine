@@ -52,3 +52,14 @@ def test_stale_cache_reclassified_and_verified_source_first():
     row=cluster(g._bt_item(raw,LEX),official)[0]
     assert row['tickers']==['NVO'] and row['official']
     assert row['sources'][0]['link']=='https://api.fda.gov/drug/'
+
+
+
+def test_named_fda_confirmation_does_not_transfer_to_same_ticker_other_product():
+    references=[g._bt_item(r,LEX) for r in g._bt_reference_items(1797000000)]
+    rows=cluster(*references)
+    assert len(rows)==1 and rows[0]['tickers']==['NVO'] and rows[0]['official']
+    assert len(rows[0]['sources'])==2
+    assert g.fda_gov_source_for('NVO',{'items':rows},'FDA approves Glemway for weight loss')
+    assert not g.fda_gov_source_for('NVO',{'items':rows},'FDA approves Wegovy for obesity')
+    assert not g._bt_reference_items(1810000000)
