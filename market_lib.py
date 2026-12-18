@@ -26,6 +26,7 @@ If a source cannot be read, the value is shown as "לא זמין". The program n
 """
 
 import json
+import math
 import os
 import re
 import threading
@@ -33,6 +34,7 @@ import time
 import urllib.parse
 import urllib.request
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 REFRESH_SECONDS = 60
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/142 Safari/537.36"
@@ -71,8 +73,40 @@ def yahoo_close_series(symbol, range_value="1y"):
         return None
 
 
-def get_market_data():
-    spx = yahoo_close_series("^GSPC", "1y")
+def spx_snapshot():
+    """One Yahoo cash-index response for both dashboard displays and trend checks."""
+    url = ("https://query1.finance.yahoo.com/v8/finance/chart/%5EGSPC"
+           "?range=1y&interval=1d&events=history")
+    try:
+        r = http_get_json(url)["chart"]["result"][0]
+        meta = r["meta"]
+        if meta.get("symbol") != "^GSPC" or meta.get("instrumentType") != "INDEX":
+            return None
+        bars = [(ts, float(c)) for ts, c in zip(r["timestamp"], r["indicators"]["quote"][0]["close"], strict=True)
+                if c is not None and math.isfinite(float(c)) and float(c) > 0]
+        if len(bars) < 2:
+            return None
+        closes = [c for _, c in bars]
+    except (KeyError, ValueError, TypeError, IndexError, OSError):
+        return None
+
+    # Yahoo's daily bar timestamp is the session start, not the quote timestamp.
+    # Only use the precise metadata time when it agrees with that bar's price and NY date.
+    quote_ts = None
+    try:
+        ts = int(meta["regularMarketTime"])
+        price = float(meta["regularMarketPrice"])
+        ny = ZoneInfo("America/New_York")
+        if (datetime.fromtimestamp(ts, ny).date() == datetime.fromtimestamp(bars[-1][0], ny).date()
+                and math.isclose(price, closes[-1], abs_tol=0.01, rel_tol=0)):
+            closes[-1], quote_ts = price, ts
+    except (KeyError, ValueError, TypeError, OverflowError, OSError):
+        pass
+    return {"closes": closes, "ts": quote_ts, "day_pct": (closes[-1] / closes[-2] - 1.0) * 100.0}
+
+
+def get_market_data(spx_closes=None):
+    spx = yahoo_close_series("^GSPC", "1y") if spx_closes is None else spx_closes
     vix = yahoo_close_series("^VIX", "3mo")
     tnx = yahoo_close_series("^TNX", "3mo")
     brent = yahoo_close_series("BZ=F", "3mo")
@@ -94,10 +128,12 @@ def get_market_data():
         "wti_3d_pct": None,
     }
 
-    if spx and len(spx) >= 200:
+    if spx:
         d["spx"] = spx[-1]
-        d["dma50"] = sum(spx[-50:]) / 50
-        d["dma200"] = sum(spx[-200:]) / 200
+        if len(spx) >= 50:
+            d["dma50"] = sum(spx[-50:]) / 50
+        if len(spx) >= 200:
+            d["dma200"] = sum(spx[-200:]) / 200
 
     if vix:
         d["vix"] = vix[-1]
@@ -271,8 +307,8 @@ def get_breadth():
     return _breadth_cache
 
 
-def get_all_data():
-    data = get_market_data()
+def get_all_data(spx_closes=None):
+    data = get_market_data(spx_closes)
     breadth = get_breadth()
     data["s5fi"] = breadth["s5fi"]
     data["s5th"] = breadth["s5th"]

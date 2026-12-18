@@ -97,10 +97,10 @@ CHECK_LABELS = {
 }
 
 
-def market_health_section():
+def market_health_section(spx):
     import market_lib as m
     try:
-        d = m.get_all_data()
+        d = m.get_all_data(spx_closes=spx["closes"] if spx else [])
         score, status, states = m.calculate_score(d)
     except Exception as e:
         fail("market", f"get_all_data/calculate_score raised: {e}")
@@ -140,17 +140,10 @@ def market_health_section():
             "state": state,
             "explain": m.CHECK_EXPLANATIONS.get(key, ""),
         })
-    # S&P 500 daily change for the hero line
-    spx_chg = None
-    try:
-        spx_s = m.yahoo_close_series("^GSPC", "5d")
-        if spx_s and len(spx_s) >= 2 and spx_s[-2]:
-            spx_chg = (spx_s[-1] / spx_s[-2] - 1.0) * 100.0
-    except Exception:
-        pass
     n_pressure = sum(1 for c in checks if c["state"] == "fail")
-    return {"score": score, "status": status, "checks": checks,
-            "spx": d.get("spx"), "spx_chg": spx_chg, "n_pressure": n_pressure}
+    return {"score": score, "status": status, "checks": checks, "spx": d.get("spx"),
+            "spx_chg": spx["day_pct"] if spx else None, "spx_ts": spx["ts"] if spx else None,
+            "n_pressure": n_pressure}
 
 
 # ---------------------------------------------------------------- dip scanner
@@ -1084,28 +1077,35 @@ def fx_quotes():
     return out
 
 
-def market_overview_section():
+def market_overview_section(spx):
     """Indices, sector heatmap, baskets and the 3-trading-day card. Spark batches of 20."""
     syms = ([s for s, _ in INDEX_SYMBOLS] + [s for s, _ in SECTOR_SYMBOLS]
             + [s for s, _ in EXTRA_ETF_ROWS] + [s for s, _, _, _ in CHANGE3_SYMBOLS])
     data = spark_closes(syms, with_meta=True)
     if not data:
         fail("overview", "spark batch failed for market overview")
-        return None
     out = {"indices": [], "sectors": [], "change3": [], "smh": None, "extra_rows": [],
            "fx": []}
     for sym, name in INDEX_SYMBOLS:
-        cl, meta = data.get(sym) or ([], {})
-        if not cl or len(cl) < 60:
-            continue
-        sma50 = sum(cl[-50:]) / 50.0
+        if sym == "^GSPC":
+            if not spx:
+                continue
+            cl = spx["closes"]
+            day_pct, ts = spx["day_pct"], spx["ts"]
+        else:
+            cl, meta = data.get(sym) or ([], {})
+            if not cl or len(cl) < 60:
+                continue
+            day_pct = (cl[-1] / cl[-2] - 1.0) * 100.0 if cl[-2] else None
+            ts = (meta or {}).get("regularMarketTime")
+        sma50 = sum(cl[-50:]) / 50.0 if len(cl) >= 50 else None
         sma200 = sum(cl[-200:]) / 200.0 if len(cl) >= 200 else None
         out["indices"].append({
             "sym": sym, "name": name, "value": cl[-1],
-            "day_pct": (cl[-1] / cl[-2] - 1.0) * 100.0 if len(cl) >= 2 and cl[-2] else None,
-            "above50": cl[-1] >= sma50,
+            "day_pct": day_pct,
+            "above50": (cl[-1] >= sma50) if sma50 is not None else None,
             "above200": (cl[-1] >= sma200) if sma200 else None,
-            "spark": cl[-20:], "ts": (meta or {}).get("regularMarketTime")})
+            "spark": cl[-20:], "ts": ts})
     def _chg3(sym):
         cl = (data.get(sym) or ([], {}))[0]
         if not cl or len(cl) < 4:
@@ -2062,6 +2062,16 @@ def tdr_chip(t):
             f'{esc(base)} · הכלל מציע להמתין</div>')
 
 
+def index_quote_asof(ts, updated):
+    ny = datetime.fromtimestamp(ts, timezone.utc).astimezone(NY_TZ)
+    # Distinguish a previous session close from a current regular-session quote.
+    if (_futures_session_context(updated)[0] == "במהלך המסחר הרגיל"
+            and ny.date() == updated.astimezone(NY_TZ).date()):
+        dj = ny.astimezone(JER)
+        return f"נכון ל־{dj.hour}:{dj.minute:02d}"
+    return f"סגירה {ny.day}.{ny.month}"
+
+
 def build_html(mh, dips, alerts, bo, updated, extra=None):
     extra = extra or {}
 
@@ -2136,15 +2146,9 @@ def build_html(mh, dips, alerts, bo, updated, extra=None):
                 chg_html = f' <span class="{cls}" dir="ltr">{spx_chg:+.2f}%</span>'
             else:
                 chg_html = ""
-            spx_asof = "סגירה רשמית אחרונה"
-            for _ix in ((extra or {}).get("overview") or {}).get("indices", []):
-                if _ix.get("sym") == "^GSPC" and _ix.get("ts"):
-                    _ny = datetime.fromtimestamp(_ix["ts"], timezone.utc).astimezone(NY_TZ)
-                    if _futures_session_context()[0] == "במהלך המסחר הרגיל":
-                        _dj = _ny.astimezone(JER)
-                        spx_asof = f"נכון ל־{_dj.hour}:{_dj.minute:02d}"
-                    else:
-                        spx_asof = f"סגירה {_ny.day}.{_ny.month}"
+            spx_asof = "שעת ציטוט לא זמינה"
+            if mh.get("spx_ts"):
+                spx_asof = index_quote_asof(mh["spx_ts"], updated)
             parts.append(
                 f'<div class="chk spxrow"><span class="dot pass"></span>'
                 f'<div class="ct"><b>S&P 500</b><span>{esc(spx_asof)}</span></div>'
@@ -2247,12 +2251,14 @@ def build_html(mh, dips, alerts, bo, updated, extra=None):
             day = ix["day_pct"]
             day_html = pct2(day) if day is not None else ""
             a50 = "מעל" if ix["above50"] else "מתחת ל־"
-            trend = f"{a50} ממוצע 50"
+            trend = f"{a50} ממוצע 50" if ix["above50"] is not None else "ממוצע 50 לא זמין"
             if ix["above200"] is not None:
                 trend += " · " + ("מעל" if ix["above200"] else "מתחת ל־") + " 200"
             val_s = f"{ix['value']:,.2f}"
             asof = "מול סגירה קודמת"
-            if ix.get("ts"):
+            if ix["sym"] == "^GSPC":
+                asof += " · " + (index_quote_asof(ix["ts"], updated) if ix.get("ts") else "שעת ציטוט לא זמינה")
+            elif ix.get("ts"):
                 _ny = datetime.fromtimestamp(ix["ts"], timezone.utc).astimezone(NY_TZ)
                 if _futures_session_context()[0] == "במהלך המסחר הרגיל":
                     _dj = _ny.astimezone(JER)
@@ -2936,11 +2942,15 @@ def main():
     t0 = time.time()
     os.makedirs(OUT_DIR, exist_ok=True)
 
-    mh = market_health_section()
     dips = dip_scan_section()
     bio = biotech_alerts()
     bo = breakout_section()
-    overview = market_overview_section()
+    import market_lib
+    spx = market_lib.spx_snapshot()
+    if not spx:
+        fail("market", "cash S&P 500 snapshot unavailable")
+    overview = market_overview_section(spx)
+    mh = market_health_section(spx)
     cnn = cnn_section()
     pm = premarket_section()
     cats = catalyst_section()
