@@ -14,6 +14,7 @@ import hashlib
 import html as htmlmod
 import calendar
 import json
+import math
 import os
 import re
 import sys
@@ -305,11 +306,11 @@ def dip_scan_section():
         r = rsi14(closes)
         if r is None or r >= 30.0:
             continue
-        prelim.append((sym, depth, ref_low, r, last))
+        prelim.append((sym, depth, ref_low, r, last, closes[-15:]))
     cands = []
     vfrac_now = _dip_vfrac()
     dip_meta["vfrac"] = vfrac_now
-    for sym, depth, ref_low, r, last in prelim:
+    for sym, depth, ref_low, r, last, chart_prices in prelim:
         closes, vols, _last_d, adj = chart_closes_volumes(sym, "3mo")
         if not vols or len(vols) < 22:
             continue
@@ -323,6 +324,9 @@ def dip_scan_section():
             "ticker": sym,
             "depth": depth,
             "above_low_pct": (last - ref_low) / ref_low * 100.0,
+            "threshold_low": ref_low,
+            "threshold_high": ref_low * 1.03,
+            "chart_prices": chart_prices,
             "rsi": r,
             "vol_mult": vol_mult,
             "last": last,
@@ -940,6 +944,8 @@ def breakout_section():
         rows = sorted([(t, x) for t, x in hits if x["status"] == st],
                       key=lambda r: -r[1]["score"])
         groups[st] = rows[:int(S["max_results_per_group"])]
+        for t, x in groups[st]:
+            x["chart_prices"] = data[t]["Close"].tail(15).tolist()
 
     # ---- recovery learning history (persists in repo, committed by workflow)
     hist_path = os.path.join(BASE_DIR, "recovery_history.json")
@@ -1822,6 +1828,12 @@ def _bt_card(c, fresh_badge, ltr):
 
 # ---------------------------------------------------------------- HTML
 CSS = """
+.threshold-chart{margin-top:8px;padding:7px 10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;color:#334155}
+.threshold-chart svg{display:block;width:100%;height:46px;color:#036879}
+.threshold-chart .tc-key{display:flex;flex-wrap:wrap;gap:3px 12px;font-size:.74rem;color:#334155}
+.threshold-chart .tc-key b{color:#115e59}.threshold-chart .tc-caption{margin-top:4px;font-size:.73rem;color:#475569}
+.threshold-chart .tc-dot{color:#0f766e}.threshold-chart .tc-level{color:#92400e}
+
 *{box-sizing:border-box;margin:0;padding:0}
 body{background:#f1f2f4;color:#1f2937;font-family:-apple-system,'Segoe UI',Arial,sans-serif;
 direction:rtl;padding:12px 12px 96px;max-width:720px;margin:0 auto}
@@ -2070,6 +2082,55 @@ def index_quote_asof(ts, updated):
         dj = ny.astimezone(JER)
         return f"נכון ל־{dj.hour}:{dj.minute:02d}"
     return f"סגירה {ny.day}.{ny.month}"
+
+
+def threshold_chart(prices, level, *, status, top=None, intraday=False):
+    """Render the recorded closes against the actual level from this scan.
+    The level is fixed for this chart; the chart does not replay prior signals.
+    """
+    try:
+        levels = [float(level)] + ([float(top)] if top is not None else [])
+        vals = [float(v) for v in prices[-15:]]
+    except (TypeError, ValueError, OverflowError):
+        return ""
+    if len(vals) < 2 or any(not math.isfinite(v) or v <= 0 for v in vals + levels):
+        return ""
+    if len(levels) == 2 and levels[1] <= levels[0]:
+        return ""
+    lower, upper = min(vals + levels), max(vals + levels)
+    pad = max((upper - lower) * .09, levels[0] * .001)
+    lower, upper = lower - pad, upper + pad
+    def y(value):
+        return 41 - 36 * (value - lower) / (upper - lower)
+    pts = ' '.join(f'{4 + i * 232 / (len(vals) - 1):.1f},{y(v):.2f}' for i, v in enumerate(vals))
+    lines = ''.join(f'<line x1="4" x2="236" y1="{y(v):.2f}" y2="{y(v):.2f}" stroke="#a16207" '
+                    'stroke-width="1.5" stroke-dasharray="5 4" vector-effect="non-scaling-stroke"/>' for v in levels)
+    band = (f'<rect x="4" y="{y(levels[1]):.2f}" width="232" height="{y(levels[0]) - y(levels[1]):.2f}" fill="#fef3c7"/>'
+            if len(levels) == 2 else '')
+    legend = (f'טווח דיפ <bdi>${levels[0]:,.2f}–${levels[1]:,.2f}</bdi>' if len(levels) == 2
+              else f'סף <bdi>${levels[0]:,.2f}</bdi>')
+    if status == 'DIP':
+        why = 'המחיר עד 3% מעל שפל הייחוס, 10%–30% מתחת לשיא; RSI מתחת ל־30 ונמצא אות מחזור.'
+    elif status == 'SETUP':
+        why = 'קרובה להתנגדות ועברה את מסנני הבסיס; הפרופיל הזה אינו אישור פריצה.'
+        if max(vals[:-1]) > levels[0] > vals[-1]:
+            why += ' המחיר חזר מתחת לסף ביחס למחירי הגרף.'
+    elif status == 'RECOVERY':
+        why = 'חצתה את סף ההתאוששות אחרי שפל עולה ועם אות מחזור.'
+    elif status == 'EXTENDED':
+        why = 'חצתה את ההתנגדות, אך הוגדרה מתוחה לפי כללי הסורק.'
+    else:
+        why = 'חצתה את ההתנגדות עם אישור מחזור ומיקום מחיר מתאים בנר.'
+    time_label = f'{len(vals)} נקודות יומיות · {"נר אחרון עשוי להיות חלקי" if intraday else "מהישן לחדש, משמאל לימין"}'
+    return ('<div class="threshold-chart">'
+            '<svg viewBox="0 0 240 46" preserveAspectRatio="none" aria-hidden="true">'
+            + band + lines + f'<polyline points="{pts}" fill="none" stroke="currentColor" stroke-width="2" '
+            'stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>'
+            f'<line x1="236" x2="236" y1="{y(vals[-1]):.2f}" y2="{y(vals[-1]):.2f}" '
+            'stroke="currentColor" stroke-width="6" stroke-linecap="round" vector-effect="non-scaling-stroke"/>'
+            '</svg><div class="tc-key"><span class="tc-level">┄ ' + legend + '</span>'
+            f'<b class="tc-dot">● מחיר בסריקה <bdi>${vals[-1]:,.2f}</bdi></b><span>{time_label}</span></div>'
+            f'<div class="tc-caption">{why}</div></div>')
 
 
 def build_html(mh, dips, alerts, bo, updated, extra=None):
@@ -2430,6 +2491,7 @@ def build_html(mh, dips, alerts, bo, updated, extra=None):
                     f'<span class="tick">{esc(t)}</span></div>'
                     f'<div class="a-head">{esc(head)}</div>'
                     f'<div class="a-comp">{esc(comp)}</div>'
+                    + threshold_chart(x.get("chart_prices", []), x["level"], status=gkey, intraday=bo.get("intraday", False))
                     + (f'<div class="a-comp" style="color:#b45309">{flags}</div>' if flags else "")
                     + f'<div class="a-bot"><a class="src-link" '
                     f'href="https://finance.yahoo.com/quote/{esc(t)}" target="_blank" '
@@ -2531,6 +2593,7 @@ def build_html(mh, dips, alerts, bo, updated, extra=None):
                 f'<span class="kbadge">דיפ</span><span class="tick">{esc(c["ticker"])}</span></div>'
                 f'<div class="a-head">עומק הדיפ: {c["depth"]:.1f}% מהשיא · מעל השפל: {c["above_low_pct"]:.1f}%</div>'
                 f'<div class="a-comp">RSI פשוט(14): {c["rsi"]:.0f} · {esc(scan_utils.volume_text(c["vol_tier"], c["vol_mult"], dip_meta["vfrac"]))}</div>'
+                f'{threshold_chart(c.get("chart_prices", []), c.get("threshold_low"), status="DIP", top=c.get("threshold_high"), intraday=dip_meta["vfrac"] is not None)}'
                 f'{tdr_chip(c.get("tdr"))}'
                 f"{links}</div>")
     elif not dip_meta["coverage_ok"]:
