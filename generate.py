@@ -1560,6 +1560,10 @@ def _bt_reference_items(cutoff):
          "link":"https://www.fda.gov/drugs/news-events-human-drugs/fda-approves-new-fixed-dose-combination-therapy-weight-reduction-and-long-term-maintenance"},
         {**base,"title":"Novo Nordisk says FDA approves Glemway for obesity","source":"Novo Nordisk","issuer":True,
          "link":"https://www.novonordisk-us.com/media/press-releases/fda-approves-glemway-obesity.html"},
+        {**base,"title":"Reuters: FDA approves Novo Nordisk’s Glemway for obesity","source":"Reuters",
+         "link":"https://live.euronext.com/en/financial-news/novo-gets-us-approval-next-gen-obesity-drug-race-lilly"},
+        {**base,"title":"NBC News: FDA approves Novo Nordisk’s Glemway for weight loss","source":"NBC News",
+         "link":"https://www.nbcnews.com/health/health-news/fda-new-weight-loss-glp-1-novo-nordisk-segmaglutide-cagrilintide-rcna615209"},
     ]
 
 
@@ -1734,6 +1738,12 @@ def _bt_item(article, lexicon):
         return None
     r.update(cls)
     owner,assets,bridge=scan_utils.breakthrough_identity(r,lexicon)
+    if (r['cat']=='fda' and not owner and not assets and not bridge
+            and re.fullmatch(r"(?:the )?fda approves (?:a )?new (?:weight loss|obesity) drug[.!]?",
+                             scan_utils._bt_title_only(title), re.I)):
+        # Clipped headline: no product/sponsor evidence, so no separate event.
+        # Do not guess which drug the clip meant or mark it as verified.
+        return None
     try:
         link=urllib.parse.urlparse(r.get('link') or '')
         host=(link.hostname or '').lower()

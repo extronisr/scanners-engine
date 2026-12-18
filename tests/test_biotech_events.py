@@ -4,7 +4,7 @@ LEX=g.scan_utils.build_bt_lexicon({'LLY':'Eli Lilly', 'XENE':'Xenon Pharmaceutic
 
 def item(t, i, **opts):
     return g._bt_item({'title':t,'link':f'https://news.example/{i}',
-                       'pub_ts':1800000000-i*100,'source':f'Publisher {i}',**opts},LEX)
+                       **{'pub_ts':1800000000-i*100},'source':f'Publisher {i}',**opts},LEX)
 
 def cluster(*items):
     return g.scan_utils.cluster_breakthroughs(items)
@@ -59,7 +59,26 @@ def test_named_fda_confirmation_does_not_transfer_to_same_ticker_other_product()
     references=[g._bt_item(r,LEX) for r in g._bt_reference_items(1797000000)]
     rows=cluster(*references)
     assert len(rows)==1 and rows[0]['tickers']==['NVO'] and rows[0]['official']
-    assert len(rows[0]['sources'])==2
+    assert len(rows[0]['sources'])==4
     assert g.fda_gov_source_for('NVO',{'items':rows},'FDA approves Glemway for weight loss')
     assert not g.fda_gov_source_for('NVO',{'items':rows},'FDA approves Wegovy for obesity')
     assert not g._bt_reference_items(1810000000)
+
+
+
+def test_live_novo_sponsor_in_post_verb_headline_and_description_bridges_to_same_event():
+    official=[g._bt_item(r,LEX) for r in g._bt_reference_items(1797000000)][0]
+    titles=['FDA approves new weekly weight loss drug produced by Novo Nordisk',
+            'FDA approves new combination weight loss drug from Novo Nordisk']
+    matches=[item(t,i,pub_ts=official['pub_ts']+86400) for i,t in enumerate(titles,1)]
+    assert all(x['owner']=='NVO' for x in matches)
+    assert len(cluster(official,*matches))==1
+    assert len(cluster(official,*matches,item("FDA approves Lilly's new weekly weight loss drug",7,pub_ts=official['pub_ts']+86400)))==2
+    assert len(cluster(official,*matches,item("FDA approves Novo's Wegovy for obesity",8,pub_ts=official['pub_ts']+86400)))==2
+
+
+def test_clipped_headline_does_not_guess_unidentified_approval():
+    assert item('FDA approves new weight loss drug',1) is None
+    assert item('FDA approves new obesity drug',2) is None
+    assert item('FDA approves new weekly weight loss drug produced by Novo Nordisk',3)
+    assert item('FDA approves Wegovy for obesity',4)

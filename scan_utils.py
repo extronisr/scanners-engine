@@ -398,7 +398,7 @@ _BT_TRIAL_REG = re.compile(
 _BT_FILING = re.compile(r"\b(?:files?|filed|filing|submits?|submitted|submission|applies|application accepted)\b", re.I)
 _BT_DEVICE = re.compile(r"\b(?:blood test|diagnostic(?: test)?|medical device|multi.cancer (?:detection|blood)|in vitro diagnostic)\b", re.I)
 _BT_MARKET_CONTEXT = re.compile(r"\b(?:indication|prescri\w+|sNDA|NDA|BLA|treat\w*|drug|therapy|vaccine|"
-                                r"tablet|injection|label expansion|marketing|brand|obesity)\b", re.I)
+                                r"tablet|injection|label expansion|marketing|brand|obesity|weight[ -](?:loss|management|reduction))\b", re.I)
 _BT_ADMIN = re.compile(r"\b(?:layoffs?|staff cuts?|cuts? .{0,20}staff|reduces? .{0,24}(?:headcount|workforce)|"
                        r"ahead of|gears up for|plans? to (?:start|launch))\b", re.I)
 
@@ -643,7 +643,7 @@ _BT_ACTION = re.compile(r"\b(?:wins?|gets?|receives?|secures?|announces?|reports
 _BT_REG_LEAD = re.compile(r"^(?:(?:U\.?S\.?|the)\s+)?FDA\s+(?:approves?|clears?|authorizes?|rejects?|oks?|o\.k\.s)\b", re.I)
 _BT_PRODUCT_AFTER = re.compile(r"\b(?i:approves?|clears?|authorizes?|rejects?|oks?)\s+(?i:the\s+)?(?!(?i:first|new|expanded|generic|of)\b)([A-Z][a-z][A-Za-z0-9-]{3,})(?=\s+(?:for|as)\b)")
 _BT_DRUG_CODE = re.compile(r"\b(?:[A-Z]{2,7}-?\d{2,5}[A-Z]?|[A-Z]{2,10}[-‑]\d{1,5})\b")
-_BT_BIO_OBESITY = re.compile(r"obesity|weight[ -]loss", re.I)
+_BT_BIO_OBESITY = re.compile(r"obesity|weight[ -](?:loss|management|reduction)", re.I)
 _BT_BIO_COMBO = re.compile(r"combination.{0,22}glp[ -]?1|next[ -]gen(?:eration)?", re.I)
 _BT_ID_NOISE = re.compile(r"^(?:GLP|F[AD]A|CDKL|HER|SARS|COVID|AT|PD|TYPE|ASCO|ESMO)\d*$", re.I)
 
@@ -663,8 +663,9 @@ def breakthrough_identity(item, lexicon):
     elif _BT_REG_LEAD.match(core):
         obj = _BT_REG_LEAD.sub('', core).strip()
         possessive = re.match(r"([A-Za-z0-9 .&+-]{2,65})['’]s\b", obj, re.I)
-        subject = possessive[1] if possessive else re.split(r"\s+(?:for|as|to treat|in|after)\s+", obj, maxsplit=1, flags=re.I)[0]
-        if not possessive and len(subject.split()) > 3:
+        byline = re.search(r"\b(?:produced by|developed by|made by|manufactured by|from)\s+([A-Za-z0-9&.-]+(?:\s+[A-Za-z0-9&.-]+){0,3})(?=$|[,;:])", obj, re.I)
+        subject = possessive[1] if possessive else byline[1] if byline else re.split(r"\s+(?:for|as|to treat|in|after)\s+", obj, maxsplit=1, flags=re.I)[0]
+        if not possessive and not byline and len(subject.split()) > 3:
             subject = ''
     else:
         subject = core[:action.start()] if action else core
@@ -690,7 +691,8 @@ def breakthrough_identity(item, lexicon):
     # Narrow description bridge when the named Novo event lacks its brand in a
     # second headline. Never infer a company from an anonymous obesity headline.
     bridge = bool(item.get('cat') == 'fda' and _BT_BIO_OBESITY.search(core)
-                  and ((owner == 'NVO' and _BT_BIO_COMBO.search(core)) or 'glemway' in assets or (owner == 'NVO' and bool(re.search(r'brand new weight loss drug', core, re.I)))
+                  and ((owner == 'NVO' and _BT_BIO_COMBO.search(core)) or 'glemway' in assets
+                       or (owner == 'NVO' and bool(re.search(r'\b(?:brand )?new (?:weekly |combination )?weight[ -]loss drug\b',core,re.I)))
                        or (not owner and re.search(r"combination.{0,22}glp[ -]?1", core, re.I))))
     return owner, sorted(assets), 'combination-glp1-obesity' if bridge else ''
 
@@ -739,7 +741,7 @@ def cluster_breakthroughs(items):
     for c in clusters:
         a=max(c['articles'],key=weight)
         sources=[]; seen=set()
-        for it in sorted(c['articles'],key=lambda x:(bool(x.get('official')), bool(x.get('issuer')), x.get('source') == 'Reuters', weight(x)),reverse=True):
+        for it in sorted(c['articles'],key=lambda x:(bool(x.get('official')), bool(x.get('issuer')), {'Reuters':2,'NBC News':1}.get(x.get('source'),0), weight(x)),reverse=True):
             href=it.get('link'); source=it.get('source') or 'מקור הדיווח'
             stamp=source.casefold()
             if href and stamp not in seen:
