@@ -2412,15 +2412,22 @@ def build_html(mh, dips, alerts, bo, updated, extra=None):
             age_note = ""
             if r.get("ts"):
                 d_q = datetime.fromtimestamp(r["ts"], timezone.utc).astimezone(JER)
-                when = (f"{d_q.hour}:{d_q.minute:02d}" if d_q.date() == run_date
+                same_day = d_q.date() == run_date
+                when = (f"{d_q.hour}:{d_q.minute:02d}" if same_day
                         else f"{d_q.day}.{d_q.month}, {d_q.hour}:{d_q.minute:02d}")
                 # Yahoo refreshes its futures snapshot about once an hour, so the
-                # quote time alone reads as "the site is an hour behind". Show the
-                # age once it stops looking like a rounding difference.
+                # quote time alone reads as "the site is an hour behind". On the same
+                # day, say how old the quote is; a quote from an earlier day already
+                # carries its date.
                 try:
                     age_min = int((updated - d_q).total_seconds() // 60)
-                    if age_min >= FUTURES_AGE_NOTE_MIN:
-                        age_note = f" · לפני {age_min} דק׳"
+                    if same_day and age_min >= FUTURES_AGE_NOTE_MIN:
+                        if age_min >= 120:
+                            age_note = f" · לפני {age_min // 60} שעות"
+                        elif age_min >= 60:
+                            age_note = f" · לפני שעה ו-{age_min - 60} דק׳"
+                        else:
+                            age_note = f" · לפני {age_min} דק׳"
                 except Exception:
                     age_note = ""
             small = "מול הסגירה הקודמת" + (f" · ציטוט {when}" if when else "") + age_note
