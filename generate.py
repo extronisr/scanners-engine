@@ -1212,6 +1212,7 @@ FUTURES_SYMBOLS = [("ES=F", "S&P 500"), ("NQ=F", "נאסדק 100"),
 FUTURES_SOURCE_URL = "https://finance.yahoo.com/quote/ES%3DF"
 NY_TZ = ZoneInfo("America/New_York")
 STALE_QUOTE_SEC = 12 * 3600   # a quote this far behind the section's freshest is marked
+FUTURES_AGE_NOTE_MIN = 15      # futures quotes are ~hourly at the source; show the age past this
 
 
 def _fut_row_from_chart(sym, name, payload):
@@ -2408,11 +2409,21 @@ def build_html(mh, dips, alerts, bo, updated, extra=None):
             else:
                 chg_html = pct2(chg)
             when = ""
+            age_note = ""
             if r.get("ts"):
                 d_q = datetime.fromtimestamp(r["ts"], timezone.utc).astimezone(JER)
                 when = (f"{d_q.hour}:{d_q.minute:02d}" if d_q.date() == run_date
                         else f"{d_q.day}.{d_q.month}, {d_q.hour}:{d_q.minute:02d}")
-            small = "מול הסגירה הקודמת" + (f" · ציטוט {when}" if when else "")
+                # Yahoo refreshes its futures snapshot about once an hour, so the
+                # quote time alone reads as "the site is an hour behind". Show the
+                # age once it stops looking like a rounding difference.
+                try:
+                    age_min = int((updated - d_q).total_seconds() // 60)
+                    if age_min >= FUTURES_AGE_NOTE_MIN:
+                        age_note = f" · לפני {age_min} דק׳"
+                except Exception:
+                    age_note = ""
+            small = "מול הסגירה הקודמת" + (f" · ציטוט {when}" if when else "") + age_note
             vix_hint = ('<small>עלייה ב-VIX = עלייה בחוסר ודאות</small>'
                         if r["sym"] == "^VIX" else "")
             val_s = f"{r['price']:,.2f}"
@@ -2431,7 +2442,8 @@ def build_html(mh, dips, alerts, bo, updated, extra=None):
         venues_txt = f" ({esc(venues)})" if venues else ""
         parts.append(
             f'<div class="ts">חוזים עתידיים{venues_txt}, דרך Yahoo Finance · '
-            'שעת הציטוט מופיעה בכל כרטיס · שאר הדף מציג סגירות רשמיות · '
+            'שעת הציטוט מופיעה בכל כרטיס · Yahoo מעדכנת את ציטוטי החוזים בערך פעם בשעה · '
+            'שאר הדף מציג סגירות רשמיות · '
             f'<a class="src-link" href="{FUTURES_SOURCE_URL}" target="_blank" rel="noopener">מקור</a></div>')
 
     parts.extend(_mapblock)
