@@ -1227,11 +1227,11 @@ def _fut_row_from_chart(sym, name, payload):
     price = meta.get("regularMarketPrice")
     if price is None and closes:
         price = closes[-1]
-    if price is None or len(closes) < 2 or not closes[-2]:
+    if price is None or (len(closes) < 2 and meta.get("regularMarketChangePercent") is None) or (len(closes) >= 2 and not closes[-2]):
         raise ValueError("missing price or history")
-    prev = closes[-2]
+    prev = closes[-2] if len(closes) >= 2 and closes[-2] else None
     return {"sym": sym, "name": name, "price": float(price),
-            "chg": (float(price) / prev - 1.0) * 100.0,
+            "chg": (float(price) / prev - 1.0) * 100.0 if prev else float(meta["regularMarketChangePercent"]),
             "ts": meta.get("regularMarketTime"),
             "venue": meta.get("fullExchangeName") or meta.get("exchangeName") or ""}
 
@@ -1275,7 +1275,7 @@ def premarket_section(now=None):
     for sym, name in FUTURES_SYMBOLS:
         try:
             url = ("https://query1.finance.yahoo.com/v8/finance/chart/"
-                   + urllib.parse.quote(sym, safe="") + "?range=5d&interval=1d")
+                   + urllib.parse.quote(sym, safe="") + "?range=1mo&interval=1d")  # 1mo: Yahoo returned an empty 5d daily series for the index futures (2026-12-30)
             payload = http_get_json(url, timeout=10, retries=1)
             rows.append(_fut_row_from_chart(sym, name, payload))
         except Exception as e:
@@ -2387,7 +2387,7 @@ def build_html(mh, dips, alerts, bo, updated, extra=None):
     session = (pm or {}).get("session") or _futures_session_context()[0]
     parts.append(f'<h3 class="sec">חוזים עתידיים · {esc(session)}</h3>')
     if pm is None:
-        parts.append('<div class="empty">ציטוטי החוזים לא היו זמינים בריצה זו — יוצגו ברענון הבא.</div>')
+        parts.append('<div class="idxgrid">' + "".join('<div class="idxcard"><span class="idxname">' + esc(_n) + '</span><b>—</b><small>לא זמין בריצה זו</small></div>' for _s, _n in FUTURES_SYMBOLS) + '</div>')
     else:
         parts.append('<div class="idxgrid">')
         run_date = updated.astimezone(JER).date() if updated.tzinfo else updated.date()
