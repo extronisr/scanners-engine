@@ -43,7 +43,7 @@ def test_hour_old_futures_quote_shows_its_age(monkeypatch):
     # the quote is instead of leaving "ציטוט 20:04" to read as a broken refresh.
     block = _futures_block(monkeypatch, datetime.fromisoformat('2026-12-30T20:04:00+02:00'))
     assert 'ציטוט 20:04' in block
-    assert 'לפני 62 דק׳' in block
+    assert 'לפני שעה ו-2 דק׳' in block
     assert 'פעם בשעה' in block
 
 
@@ -59,4 +59,10 @@ def test_futures_grid_survives_so_the_wide_layout_keeps_working(monkeypatch):
     block = _futures_block(monkeypatch, datetime.fromisoformat('2026-12-30T20:04:00+02:00'))
     assert '<div class="idxgrid">' in block
     assert block.count('<div class="idxcard">') == 1
-    assert re.search(r'<small>מול הסגירה הקודמת · ציטוט 20:04 · לפני 62 דק׳</small>', block)
+    assert re.search(r'<small>מול הסגירה הקודמת · ציטוט 20:04 · לפני שעה ו-2 דק׳</small>', block)
+
+
+def test_quote_from_an_earlier_day_keeps_its_date_and_no_age(monkeypatch):
+    block = _futures_block(monkeypatch, datetime.fromisoformat('2026-12-29T23:00:00+02:00'))
+    assert 'ציטוט 29.12, 23:00' in block
+    assert 'לפני' not in block
